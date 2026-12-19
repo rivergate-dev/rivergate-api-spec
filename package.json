@@ -1,0 +1,13 @@
+{
+  "name": "@rivergate-dev/api-spec",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Canonical RiverGate REST API OpenAPI contract",
+  "scripts": {
+    "lint": "redocly lint openapi.yaml",
+    "preview": "redocly preview-docs openapi.yaml"
+  },
+  "devDependencies": {
+    "@redocly/cli": "2.96.0"
+  }
+}

@@ -1,0 +1,12 @@
+extends:
+  - recommended
+rules:
+  operation-operationId: error
+  operation-summary: error
+  operation-4xx-response: off
+  operation-2xx-response: off
+  no-path-trailing-slash: off
+  no-server-example.com: off
+  spec-strict-refs: error
+  tag-description: off
+  no-unused-components: warn

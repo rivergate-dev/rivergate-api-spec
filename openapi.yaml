@@ -1,0 +1,3335 @@
+openapi: 3.1.0
+info:
+  title: Rivergate API
+  version: 1.0.0
+  contact:
+    name: Rivergate SDK maintainers
+    url: https://github.com/rivergate-dev
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: >-
+    Public REST contract for Rivergate. The API is versioned under /api/v1.
+    Secret values are returned only by explicit value routes and secret reads
+    fail closed unless the corresponding durable audit event commits.
+servers:
+  - url: https://localhost:8080
+    description: Local development; use HTTP only on loopback when TLS is not configured
+  - url: https://rivergate.example.com
+    description: Replace with the deployed Rivergate origin
+tags:
+  - name: Authentication
+  - name: Organizations
+  - name: Projects
+  - name: Environments
+  - name: ANUBIS Secrets
+  - name: ANUBIS KMS
+  - name: ANUBIS Dynamic Credentials
+  - name: HORUS PKI
+  - name: OSIRIS Observability
+  - name: Platform Operations
+  - name: Platform Recovery
+  - name: First-time Setup
+security:
+  - BearerToken: []
+  - BrowserSession: []
+paths:
+  /.well-known/acme-challenge/{token}:
+    parameters:
+      - { name: token, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,256}$' } }
+    get:
+      tags: [HORUS PKI]
+      operationId: getACMEHTTP01Challenge
+      summary: Get acmehttp 01 challenge
+      description: Public, short-lived HTTP-01 key authorization. DNS-01 and TLS-ALPN-01 do not use this endpoint.
+      responses:
+        '200':
+          description: Key authorization as plain text
+          content:
+            text/plain:
+              schema: { type: string, maxLength: 512 }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/setup/status:
+    get:
+      tags: [First-time Setup]
+      operationId: getInstallationSetupStatus
+      security: []
+      summary: Read public installation and onboarding state
+      description: Returns only sanitized lifecycle flags. PostgreSQL is authoritative; no setup credentials or provider secrets are returned.
+      responses:
+        '200': { description: Current infrastructure and onboarding state }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/setup/session:
+    post:
+      tags: [First-time Setup]
+      operationId: createInstallationSetupSession
+      security: []
+      summary: Claim the single expiring setup owner session
+      description: Available only before activation. Sets an installation-scoped HttpOnly setup cookie and a separate CSRF verifier cookie.
+      responses:
+        '204': { description: Setup session established }
+        '409': { description: "Setup is active, closed, or owned by another browser" }
+  /api/v1/setup/admin:
+    post:
+      tags: [First-time Setup]
+      operationId: createInitialSuperAdministrator
+      security: []
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      summary: Create the initial instance-level Super Admin
+      description: Requires the active setup cookie, CSRF verifier, an incomplete installation, and a server-side sequential state transition. Password hashes use Argon2id and are never returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [first_name, last_name, email, password]
+              properties:
+                first_name: { type: string, minLength: 1, maxLength: 100 }
+                last_name: { type: string, minLength: 1, maxLength: 100 }
+                email: { type: string, format: email, maxLength: 320 }
+                password: { type: string, format: password, minLength: 12, maxLength: 1024, writeOnly: true }
+                edit: { type: boolean, description: Explicitly edit the same initial administrator before activation. }
+      responses:
+        '201': { description: Initial administrator created }
+        '200': { description: Initial administrator updated before activation }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { description: Invalid setup transition or administrator already exists }
+  /api/v1/setup/organization:
+    post:
+      tags: [First-time Setup]
+      operationId: createInitialOrganization
+      security: []
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      summary: Create the initial organization and owner binding
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slug, display_name]
+              properties:
+                slug: { type: string, pattern: '^[a-z][a-z0-9-]{0,62}$' }
+                display_name: { type: string, minLength: 1, maxLength: 255 }
+                edit: { type: boolean, description: Explicitly edit the initial organization before activation. }
+      responses:
+        '201': { description: Initial organization created }
+        '200': { description: Initial organization updated before activation }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { description: Invalid setup transition or organization slug is unavailable }
+  /api/v1/setup/access-policy:
+    post:
+      tags: [First-time Setup]
+      operationId: configureInitialAccessPolicy
+      security: []
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      summary: Configure account creation policy and enabled login methods
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account_creation_policy, enabled_auth_methods]
+              properties:
+                account_creation_policy: { type: string, enum: [invite_only, anyone] }
+                allowed_email_domains: { type: array, items: { type: string } }
+                enabled_auth_methods: { type: array, items: { type: string, enum: [email_password, oidc] } }
+                edit: { type: boolean }
+      responses:
+        '200': { description: Access policy saved }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { description: Invalid setup transition or provider is not configured }
+  /api/v1/setup/review:
+    get:
+      tags: [First-time Setup]
+      operationId: getInitialSetupReview
+      security: []
+      summary: Read a sanitized review of setup settings
+      description: Requires the active setup session. Passwords, OAuth credentials, and key material are never included.
+      responses:
+        '200': { description: "Sanitized administrator, organization, access, and provider status" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: Setup review is not available at the current step }
+  /api/v1/setup/complete:
+    post:
+      tags: [First-time Setup]
+      operationId: activateInstallation
+      security: []
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      summary: Confirm reviewed setup and activate Rivergate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmed]
+              properties:
+                confirmed: { type: boolean, description: Must be true to complete the one-time installation. }
+      responses:
+        '200': { description: Installation is active; initial setup mutations are permanently closed }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { description: Mandatory setup steps are incomplete }
+  /health/live:
+    get:
+      operationId: healthLiveness
+      security: []
+      summary: Check whether the API process is alive
+      responses:
+        '200': { description: Process is alive }
+  /health/ready:
+    get:
+      operationId: healthReadiness
+      security: []
+      summary: Check whether PostgreSQL and Redis are ready
+      responses:
+        '200': { description: Required dependencies are ready }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/system/observability:
+    get:
+      tags: [Platform Operations]
+      operationId: getSystemObservabilityOverview
+      security:
+        - BrowserSession: []
+      summary: Read deployment-wide Rivergate service health
+      description: Restricted to Rivergate system administrators. This deployment-level view is separate from organization-scoped OSIRIS dashboards.
+      responses:
+        '200':
+          description: Live component health, API process counters, PostgreSQL and Redis pool snapshots, aggregate rotation state and worker job outcomes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ObservabilityOverview' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/system/access-policy:
+    get:
+      tags: [Platform Operations]
+      operationId: getInstanceAccessPolicy
+      security: [{ BrowserSession: [] }]
+      summary: Read instance-wide account creation policy
+      description: Restricted to human system administrators. Reports provider availability but no credentials.
+      responses:
+        '200': { description: Access policy and sanitized authentication method status }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [Platform Operations]
+      operationId: updateInstanceAccessPolicy
+      security: [{ BrowserSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      summary: Update instance-wide account creation policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account_creation_policy, enabled_auth_methods]
+              properties:
+                account_creation_policy: { type: string, enum: [invite_only, anyone] }
+                allowed_email_domains: { type: array, items: { type: string } }
+                enabled_auth_methods: { type: array, items: { type: string, enum: [email_password, oidc] } }
+      responses:
+        '200': { description: Access policy updated and audited }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Provider configuration does not permit this selection }
+  /api/v1/system/recovery/:
+    get:
+      tags: [Platform Recovery]
+      operationId: getPlatformRecoveryStatus
+      security: [{ BrowserSession: [] }]
+      summary: Read encrypted platform backup and recovery status
+      description: System-admin only. Reports key references and fingerprints, never key bytes.
+      responses:
+        '200': { description: Recovery configuration and status, content: { application/json: { schema: { $ref: '#/components/schemas/PlatformRecoveryStatus' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/system/recovery/backups:
+    get:
+      tags: [Platform Recovery]
+      operationId: listPlatformBackups
+      security: [{ BrowserSession: [] }]
+      summary: List encrypted recovery points
+      responses:
+        '200': { description: Recovery catalog, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/PlatformBackup' } } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Platform Recovery]
+      operationId: createPlatformBackup
+      security: [{ BrowserSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      summary: Queue an encrypted PostgreSQL and configuration backup
+      responses:
+        '202': { $ref: '#/components/responses/Created' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/system/recovery/jobs:
+    get:
+      tags: [Platform Recovery]
+      operationId: listPlatformRecoveryJobs
+      security: [{ BrowserSession: [] }]
+      summary: List backup, verification and restore-test jobs
+      responses:
+        '200': { description: Recent recovery jobs }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/system/recovery/backups/{backup}/verify:
+    post:
+      tags: [Platform Recovery]
+      operationId: verifyPlatformBackup
+      security: [{ BrowserSession: [] }]
+      parameters:
+        - { name: backup, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+        - { $ref: '#/components/parameters/CSRFToken' }
+      summary: Queue manifest, encryption and PostgreSQL archive verification
+      responses:
+        '202': { $ref: '#/components/responses/Created' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/system/recovery/backups/{backup}/restore-tests:
+    post:
+      tags: [Platform Recovery]
+      operationId: runPlatformRestoreExercise
+      security: [{ BrowserSession: [] }]
+      parameters:
+        - { name: backup, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+        - { $ref: '#/components/parameters/CSRFToken' }
+      summary: Restore into the configured empty isolated recovery database and verify it
+      responses:
+        '202': { $ref: '#/components/responses/Created' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /openapi.yaml:
+    get:
+      operationId: getOpenAPISpecification
+      security: []
+      summary: Download this OpenAPI document
+      responses:
+        '200': { description: OpenAPI YAML }
+  /auth/local/login:
+    post:
+      tags: [Authentication]
+      operationId: loginLocalAdministrator
+      security: []
+      summary: Sign in with the local bootstrap or explicitly activated recovery account
+      description: The initial password must be changed before privileged requests. After OIDC administrator handoff, login is available only during an operator activated recovery window.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, description: Initial administrator email address; legacy bootstrap installations may use admin. }
+                password: { type: string, format: password, maxLength: 1024 }
+      responses:
+        '200': { description: Browser session cookies set; includes password_change_required }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /auth/local/password:
+    post:
+      tags: [Authentication]
+      operationId: changeLocalAdministratorPassword
+      summary: Change local administrator password
+      security:
+        - BrowserSession: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, format: password, maxLength: 1024 }
+                new_password: { type: string, format: password, minLength: 12, maxLength: 1024 }
+      responses:
+        '204': { description: Password changed; sign in again }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/oidc/provider:
+    get:
+      tags: [Authentication]
+      operationId: getOIDCProviderConfiguration
+      summary: Get OIDC provider configuration
+      security:
+        - BrowserSession: []
+      responses:
+        '200': { description: OIDC metadata without the client secret }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [Authentication]
+      operationId: configureOIDCProvider
+      summary: Configure OIDC provider
+      security:
+        - BrowserSession: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [issuer, client_id, client_secret, redirect_url]
+              properties:
+                issuer: { type: string, format: uri }
+                client_id: { type: string, minLength: 1, maxLength: 512 }
+                client_secret: { type: string, format: password, minLength: 1, maxLength: 4096, writeOnly: true }
+                redirect_url: { type: string, format: uri, description: Exact callback URL ending in /auth/oidc/callback }
+      responses:
+        '200': { description: Provider configured; client secret is never returned }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /auth/oidc/status:
+    get:
+      tags: [Authentication]
+      operationId: getOIDCSignInStatus
+      security: []
+      summary: Check whether browser OIDC sign-in is configured
+      responses:
+        '200':
+          description: OIDC sign-in availability without provider credentials
+          content:
+            application/json:
+              schema: { type: object, required: [configured], properties: { configured: { type: boolean } } }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /auth/identities:
+    get:
+      tags: [Authentication]
+      operationId: listRivergateIdentities
+      summary: List rivergate identities
+      security:
+        - BrowserSession: []
+      responses:
+        '200': { description: "Identity metadata including human or machine kind, exact subject and system administrator status" }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/identities/{principal}/system-admin:
+    post:
+      tags: [Authentication]
+      operationId: grantOIDCSystemAdministrator
+      summary: Grant OIDC system administrator
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: principal
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '204': { description: Role granted and normal local login disabled }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Target identity is unavailable }
+  /auth/identities/{principal}/status:
+    put:
+      tags: [Authentication]
+      operationId: setOIDCIdentityStatus
+      summary: Set OIDC identity status
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: principal
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [active, disabled] }
+      responses:
+        '204': { description: Status updated; disabling revokes existing sessions and API tokens }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Identity is unavailable or is the last active OIDC system administrator }
+  /auth/oidc/login:
+    get:
+      tags: [Authentication]
+      operationId: startOIDCLogin
+      security: []
+      summary: Start browser OIDC sign-in
+      responses:
+        '302': { description: Redirect to configured OIDC provider }
+        '400': { description: Sign-in host does not match the configured callback host }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /auth/oidc/callback:
+    get:
+      tags: [Authentication]
+      operationId: completeOIDCLogin
+      security: []
+      summary: OIDC provider callback
+      responses:
+        '303': { description: Browser session established; redirect to dashboard }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/session:
+    get:
+      tags: [Authentication]
+      operationId: getBrowserSession
+      security:
+        - BrowserSession: []
+      summary: Get the current browser identity
+      responses:
+        '200':
+          description: Active session identity
+          content:
+            application/json:
+              schema: { type: object, properties: { principal_id: { type: string }, email: { type: string }, name: { type: string }, expires_at: { type: string, format: date-time }, auth_method: { type: string, enum: [local, oidc] }, password_change_required: { type: boolean }, system_admin: { type: boolean } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/logout:
+    post:
+      tags: [Authentication]
+      operationId: logoutBrowserSession
+      summary: Logout browser session
+      security:
+        - BrowserSession: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '204': { description: Session revoked }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/tokens:
+    get:
+      tags: [Authentication]
+      operationId: listAPITokens
+      security:
+        - BrowserSession: []
+      summary: List the current user's token metadata
+      responses:
+        '200':
+          description: Token metadata; token values are never listed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/APIToken' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Authentication]
+      operationId: createAPIToken
+      security:
+        - BrowserSession: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      summary: Create a personal API token; its value is returned once
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, expires_in_days]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80 }
+                expires_in_days: { type: integer, minimum: 1, maximum: 90 }
+      responses:
+        '201':
+          description: Token issued after its audit record commits
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, item]
+                properties:
+                  token: { type: string, description: Raw bearer token; shown only in this response. }
+                  item: { $ref: '#/components/schemas/APIToken' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/tokens/{token}:
+    delete:
+      tags: [Authentication]
+      operationId: revokeAPIToken
+      summary: Revoke API token
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+          description: Token identifier, not the token value
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '204': { description: Token revoked }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /auth/workload/token-exchange:
+    post:
+      tags: [Authentication]
+      operationId: exchangeWorkloadToken
+      security: []
+      summary: Exchange a trusted workload OIDC JWT for a five-minute Rivergate token
+      description: Rivergate validates the exact configured issuer, JWKS signature, audience and time bounds. Authorization requires an active exact OIDC subject mapping or a Kubernetes namespace, ServiceAccount name and UID mapping. The exchange is durably audited before the opaque token is returned. TokenReview is not used. The legacy service_account_token field remains supported for Kubernetes clients.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cluster_id]
+              oneOf:
+                - required: [service_account_token]
+                - required: [workload_token]
+              properties:
+                cluster_id: { type: string, minLength: 1, maxLength: 128 }
+                service_account_token: { type: string, writeOnly: true, maxLength: 16384, deprecated: true, description: Backward-compatible field for projected Kubernetes ServiceAccount JWTs. }
+                workload_token: { type: string, writeOnly: true, maxLength: 16384, description: OIDC JWT from the explicitly configured issuer and audience. }
+      responses:
+        '200':
+          description: Opaque bearer token returned once; expires in five minutes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkloadToken' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /auth/workload/clusters:
+    get:
+      tags: [Authentication]
+      operationId: listWorkloadTrust
+      security:
+        - BrowserSession: []
+      summary: List configured workload issuer trust
+      responses:
+        '200': { description: "Explicit issuer, JWKS URL, audience and status; system administrator only" }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/workload/clusters/{cluster}:
+    parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema: { type: string, maxLength: 128 }
+      - $ref: '#/components/parameters/CSRFToken'
+    put:
+      tags: [Authentication]
+      operationId: configureWorkloadTrust
+      security:
+        - BrowserSession: []
+      summary: Configure explicit issuer and JWKS trust for a workload trust ID
+      description: HTTPS issuer and JWKS URLs only. Supports Kubernetes, cloud provider OIDC and other JWT workloads. Updating trust revokes previously issued workload tokens for that ID.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [issuer, jwks_url, audience]
+              properties:
+                issuer: { type: string, format: uri, maxLength: 2048 }
+                jwks_url: { type: string, format: uri, maxLength: 2048 }
+                audience: { type: string, minLength: 1, maxLength: 512 }
+      responses:
+        '200': { description: Trust saved and audited }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Authentication]
+      operationId: disableWorkloadTrust
+      security:
+        - BrowserSession: []
+      summary: Disable a workload trust ID and reject its token exchanges
+      responses:
+        '204': { description: Trust disabled and issued tokens revoked }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/workload/clusters/{cluster}/mappings:
+    parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema: { type: string, maxLength: 128 }
+    get:
+      tags: [Authentication]
+      operationId: listWorkloadMappings
+      security:
+        - BrowserSession: []
+      summary: List exact workload identity mappings
+      responses:
+        '200': { description: Mappings and machine principal IDs; system administrator only }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Authentication]
+      operationId: mapWorkloadIdentity
+      security:
+        - BrowserSession: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      summary: Map an exact OIDC subject or Kubernetes ServiceAccount UID to a machine principal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              oneOf:
+                - required: [subject]
+                - required: [namespace, service_account_name, service_account_uid]
+              properties:
+                subject: { type: string, minLength: 1, maxLength: 2048, description: Exact JWT sub claim for generic OIDC workloads. }
+                namespace: { type: string, maxLength: 253 }
+                service_account_name: { type: string, maxLength: 253 }
+                service_account_uid: { type: string, maxLength: 256 }
+      responses:
+        '201': { description: Mapping and non-human machine principal created; grant organization policy separately }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/workload/clusters/{cluster}/mappings/{mapping}:
+    parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema: { type: string, maxLength: 128 }
+      - name: mapping
+        in: path
+        required: true
+        schema: { type: string, maxLength: 128 }
+      - $ref: '#/components/parameters/CSRFToken'
+    delete:
+      tags: [Authentication]
+      operationId: disableWorkloadIdentityMapping
+      security:
+        - BrowserSession: []
+      summary: Disable a workload mapping and revoke its active Rivergate tokens
+      responses:
+        '204': { description: Mapping disabled and tokens revoked }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations:
+    get:
+      tags: [Organizations]
+      operationId: listOrganizations
+      summary: List organizations
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Organizations]
+      operationId: createOrganization
+      summary: Create organization
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/OrganizationInput' }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}:
+    parameters: [{ $ref: '#/components/parameters/Organization' }]
+    get:
+      tags: [Organizations]
+      operationId: getOrganization
+      summary: Get organization
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Organizations]
+      operationId: updateOrganization
+      summary: Update organization
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/OrganizationUpdate' }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/osiris/overview:
+    parameters: [{ $ref: '#/components/parameters/Organization' }]
+    get:
+      tags: [OSIRIS Observability]
+      operationId: getOrganizationOSIRISOverview
+      summary: Read organization-scoped ANUBIS, HORUS and API telemetry
+      description: Requires the observability.read organization action. The server authorizes the principal against the organization before querying tenant-filtered history. Secret values, actor IDs, resource IDs and credentials are never returned.
+      responses:
+        '200': { description: Organization-scoped telemetry, content: { application/json: { schema: { $ref: '#/components/schemas/OrganizationOSIRISOverview' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/members:
+    parameters: [{ $ref: '#/components/parameters/Organization' }]
+    get:
+      tags: [Organizations]
+      operationId: listMembers
+      summary: List members
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+    post:
+      tags: [Organizations]
+      operationId: grantMember
+      summary: Grant member
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      description: The machine role is membership-only and grants no actions. Machine identities must use this role and receive separate narrow scoped policies. Human identities cannot use the machine role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [principal_id, role]
+              properties:
+                principal_id: { type: string }
+                role: { type: string, enum: [owner, admin, developer, secret_reader, auditor, operator, machine] }
+      responses:
+        '204': { description: Membership granted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/members/{principal}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Principal' }
+    delete:
+      tags: [Organizations]
+      operationId: revokeMember
+      summary: Revoke member
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Membership suspended }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/policies:
+    parameters: [{ $ref: '#/components/parameters/Organization' }]
+    get:
+      tags: [Organizations]
+      operationId: listPolicyBindings
+      summary: List policy bindings
+      parameters:
+        - { name: scope_type, in: query, schema: { type: string } }
+        - { name: scope_id, in: query, schema: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+    post:
+      tags: [Organizations]
+      operationId: grantPolicyBinding
+      summary: Grant policy binding
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [principal_id, scope_type, scope_id, role]
+              properties:
+                principal_id: { type: string }
+                scope_type: { type: string, enum: [organization, project, environment, secret] }
+                scope_id: { type: string }
+                role: { type: string, enum: [owner, admin, developer, secret_reader, auditor, operator, key_user] }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/policies/{binding}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - name: binding
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [Organizations]
+      operationId: revokePolicyBinding
+      summary: Revoke policy binding
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Policy binding revoked }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/keys:
+    parameters: [{ $ref: '#/components/parameters/Organization' }]
+    get:
+      tags: [Organizations]
+      operationId: listOrganizationKeyMetadata
+      summary: List non-secret key metadata for an organization
+      description: Requires organization key-management permission. Wrapped key bytes and plaintext key material are never returned.
+      responses:
+        '200':
+          description: Organization and project key metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        organization_id: { type: string }
+                        project_id: { type: string }
+                        type: { type: string, enum: [organization_kek, project_key] }
+                        version: { type: integer }
+                        status: { type: string, enum: [active, retained, revoked] }
+                        parent_key_id: { type: string }
+                        parent_key_version: { type: integer }
+                        created_at: { type: string, format: date-time }
+                        updated_at: { type: string, format: date-time }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/audit:
+    parameters: [{ $ref: '#/components/parameters/Organization' }]
+    get:
+      tags: [Organizations]
+      operationId: listOrganizationAuditEvents
+      summary: List security audit events for an organization
+      description: Requires organization audit-read permission. Each successful read is itself recorded in the system audit chain. No secret values are included.
+      parameters:
+        - name: before
+          in: query
+          schema: { type: integer, minimum: 1 }
+          description: Return events with a lower sequence number than this cursor.
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Audit events ordered newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        sequence: { type: integer }
+                        actor_type: { type: string }
+                        actor_id: { type: string }
+                        action: { type: string }
+                        resource_type: { type: string }
+                        resource_id: { type: string }
+                        outcome: { type: string }
+                        request_id: { type: string }
+                        occurred_at: { type: string, format: date-time }
+                        event_hash: { type: string }
+                  next_before: { type: integer }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/key-rotations:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+    post:
+      tags: [Organizations]
+      operationId: startOrganizationKeyRotation
+      summary: Start or resume organization KEK rewrapping
+      description: Requires organization key-management permission. Activates a new organization KEK and asynchronously rewraps retained project keys and provider configuration keys. Secret ciphertext and plaintext are unchanged; previous KEKs remain retained.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '202':
+          description: Rotation job accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HierarchyRotationJob' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/key-rotations/{job}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - name: job
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Organizations]
+      operationId: getOrganizationKeyRotation
+      summary: Read organization-key rotation status
+      responses:
+        '200':
+          description: Current rotation progress
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HierarchyRotationJob' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/key-rotations:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    post:
+      tags: [Projects]
+      operationId: startProjectKeyRotation
+      summary: Start or resume the current project-key rewrap job
+      description: Requires project key-management permission. Activates a new project key and asynchronously rewraps historical secret DEKs and customer-managed KMS key versions in durable PostgreSQL batches. Data ciphertext and plaintext are not changed or returned; previous keys are retained.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '202':
+          description: Rotation job accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectKeyRotationJob' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/key-rotations/{job}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: job
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Projects]
+      operationId: getProjectKeyRotation
+      summary: Read project-key rotation status
+      description: Requires project key-management permission. Job state contains key references and progress counts only.
+      responses:
+        '200':
+          description: Current rotation progress
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectKeyRotationJob' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dek-reencryptions:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    post:
+      tags: [Projects]
+      operationId: startDEKReencryption
+      summary: Start fresh-DEK re-encryption for a project
+      description: Requires project key-management permission. With neither version_ids nor dek_ids, snapshots all stored project versions. Supply version_ids to select logical versions directly, or dek_ids to identify every stored version using a compromised DEK; the two selectors cannot be combined. The job items identify affected secrets and versions. Each envelope is replaced using a fresh DEK and the current crypto mode. Logical version IDs and numbers remain stable; plaintext and key material are never returned.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version_ids:
+                  type: array
+                  maxItems: 1000
+                  uniqueItems: true
+                  items: { type: string, pattern: '^[a-fA-F0-9]{32}$' }
+                dek_ids:
+                  type: array
+                  maxItems: 1000
+                  uniqueItems: true
+                  items: { type: string, pattern: '^[a-fA-F0-9]{32}$' }
+      responses:
+        '202':
+          description: Re-encryption job accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DEKReencryptionJob' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dek-reencryptions/{job}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: job
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Projects]
+      operationId: getDEKReencryption
+      summary: Read DEK re-encryption progress
+      description: Requires project key-management permission. Returns job identifiers and progress counts only.
+      responses:
+        '200':
+          description: Current re-encryption progress
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DEKReencryptionJob' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dek-reencryptions/{job}/items:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: job
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Projects]
+      operationId: listDEKReencryptionItems
+      summary: List secret versions selected for re-encryption
+      description: Requires project key-management permission. Returns secret and version identifiers with per-item progress only.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 1000000, default: 0 } }
+      responses:
+        '200':
+          description: Snapshotted secret versions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DEKReencryptionItems' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/secret-retention:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [Secrets]
+      operationId: getSecretRetentionPolicy
+      summary: Read project secret retention policy
+      description: Requires project key-management permission. The default retention is 90 days when no project override is configured.
+      responses:
+        '200':
+          description: Project retention policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecretRetentionPolicy' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    put:
+      tags: [Secrets]
+      operationId: setSecretRetentionPolicy
+      summary: Configure project secret retention
+      description: Requires project key-management permission. Soft-deleted secret metadata and ciphertext become eligible for live-database purge after this many days. Purged data may still exist in database backups until their retention period expires.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [retention_days]
+              properties:
+                retention_days: { type: integer, minimum: 1, maximum: 3650 }
+      responses:
+        '200':
+          description: Updated project retention policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecretRetentionPolicy' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [ANUBIS KMS]
+      operationId: listKMSKeys
+      summary: List project KMS key metadata
+      description: Requires project metadata access. Key material and wrapped key bytes are never returned.
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [ANUBIS KMS]
+      operationId: createKMSKey
+      summary: Create a customer managed AES-256-GCM key
+      description: Requires project key-management permission. The generated key is wrapped by the project's active key before PostgreSQL storage.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateKMSKeyRequest' }
+      responses:
+        '201': { description: Key created, content: { application/json: { schema: { $ref: '#/components/schemas/KMSKey' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys/{key}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: key
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [ANUBIS KMS]
+      operationId: setKMSKeyStatus
+      summary: Enable or disable a KMS key
+      description: Disabling prevents new encryption and decryption operations. Requires project key-management permission.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KMSKeyStatusRequest' }
+      responses:
+        '200': { description: Updated metadata, content: { application/json: { schema: { $ref: '#/components/schemas/KMSKey' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [ANUBIS KMS]
+      operationId: destroyKMSKey
+      summary: Request delayed destruction of a disabled KMS key
+      description: Starts a 24-hour destruction delay. A different project key manager must confirm after the delay. Re-enabling the key cancels the request. Requires project key-management permission.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '202': { description: Delayed destruction requested, content: { application/json: { schema: { $ref: '#/components/schemas/KMSDestructionRequest' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys/{key}/destroy:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: key
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS KMS]
+      operationId: confirmKMSKeyDestruction
+      summary: Confirm delayed key destruction
+      description: Requires a different key manager from the requester and a completed 24-hour delay. Wrapped key material is then irreversibly cleared.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '200': { description: Destroyed key tombstone, content: { application/json: { schema: { $ref: '#/components/schemas/KMSKey' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys/{key}/rotate:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: key
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS KMS]
+      operationId: rotateKMSKey
+      summary: Create and activate a new key version
+      description: The previous version remains available for decrypting existing ciphertext. Requires project key-management permission.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '200': { description: New active version, content: { application/json: { schema: { $ref: '#/components/schemas/KMSKey' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys/{key}/encrypt:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: key
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS KMS]
+      operationId: encryptWithKMSKey
+      summary: Encrypt data using the active KMS key version
+      description: Requires project key-use permission. Plaintext is accepted only in the request body; returned envelope includes the authenticated encryption context.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KMSEncryptRequest' }
+      responses:
+        '200': { description: Authenticated ciphertext, content: { application/json: { schema: { $ref: '#/components/schemas/KMSEnvelope' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys/{key}/decrypt:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: key
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS KMS]
+      operationId: decryptWithKMSKey
+      summary: Decrypt data using a retained or active key version
+      description: Requires project key-use permission. Plaintext is returned only after the durable audit event commits.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [envelope]
+              properties:
+                envelope: { $ref: '#/components/schemas/KMSEnvelope' }
+      responses:
+        '200': { description: Plaintext as base64 bytes, content: { application/json: { schema: { type: object, required: [plaintext], properties: { plaintext: { type: string, format: byte } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys/{key}/data-keys:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: key
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS KMS]
+      operationId: generateKMSDataKey
+      summary: Generate a DEK and return plaintext and wrapped copies
+      description: Requires project key-use permission. The plaintext key is returned once; Rivergate does not persist it.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '200': { description: Generated data key, content: { application/json: { schema: { $ref: '#/components/schemas/KMSDataKey' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/kms/keys/{key}/data-keys/decrypt:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: key
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS KMS]
+      operationId: unwrapKMSDataKey
+      summary: Unwrap a previously generated DEK
+      description: Requires project key-use permission and returns plaintext only after the durable audit event commits.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key_version, data_key_id, encrypted_key]
+              properties:
+                key_version: { type: integer, minimum: 1 }
+                data_key_id: { type: string }
+                encrypted_key: { type: string, format: byte }
+      responses:
+        '200': { description: Plaintext DEK as base64 bytes, content: { application/json: { schema: { type: object, required: [plaintext_key], properties: { plaintext_key: { type: string, format: byte } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dynamic-credential-providers:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [ANUBIS Dynamic Credentials]
+      operationId: listDynamicCredentialProviders
+      summary: List dynamic credential providers
+      description: Requires project metadata access. Provider credentials are never returned.
+      responses:
+        '200': { $ref: '#/components/responses/DynamicCredentialProviders' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [ANUBIS Dynamic Credentials]
+      operationId: registerDynamicCredentialProvider
+      summary: Register a dynamic credential target
+      description: Requires project key-management permission. Provider configuration is organization-KEK-wrapped and encrypted at rest. PostgreSQL targets are checked for verified TLS, safe parameter logging, and installed provider functions. Redis targets use ACL users restricted to a key prefix and command allowlist. MongoDB users receive database-scoped read or readWrite roles over verified TLS. MySQL users receive database-scoped SELECT, INSERT, UPDATE and DELETE privileges over verified TLS. Lease expiry and revocation require the Rivergate worker.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              oneOf:
+                - type: object
+                  required: [provider_type, dsn]
+                  properties:
+                    provider_type: { type: string, const: postgresql }
+                    dsn: { type: string, format: password, writeOnly: true, maxLength: 8192, description: Sensitive PostgreSQL connection string; never returned. }
+                - type: object
+                  required: [provider_type, address, username, password, key_prefix]
+                  properties:
+                    provider_type: { type: string, const: redis }
+                    address: { type: string, description: Redis host and port. Must match DYNAMIC_CREDENTIAL_ALLOWED_TARGETS. }
+                    username: { type: string, description: Redis administrative ACL username. }
+                    password: { type: string, format: password, writeOnly: true, maxLength: 4096, description: Redis administrative ACL password; encrypted at rest and never returned. }
+                    database: { type: integer, minimum: 0, default: 0 }
+                    tls: { type: boolean, default: true }
+                    key_prefix: { type: string, minLength: 1, maxLength: 128, description: Every issued Redis ACL user is restricted to keys beginning with this prefix. }
+                    commands:
+                      type: array
+                      maxItems: 32
+                      uniqueItems: true
+                      items: { type: string, enum: [get, set, del, exists, expire, ttl, incr, decr, hget, hset, hdel, lrange, lpush, rpush, sadd, srem, smembers, zadd, zrange, zrem, mget, mset] }
+                - type: object
+                  required: [provider_type, uri, mongo_database, mongo_roles]
+                  properties:
+                    provider_type: { type: string, const: mongodb }
+                    uri: { type: string, format: password, writeOnly: true, maxLength: 8192, description: "MongoDB administrative connection URI for a deployment supporting createUser, updateUser and dropUser. Must use verified TLS and match DYNAMIC_CREDENTIAL_ALLOWED_TARGETS. Encrypted at rest and never returned." }
+                    mongo_database: { type: string, minLength: 1, maxLength: 63 }
+                    mongo_roles: { type: array, minItems: 1, maxItems: 2, uniqueItems: true, items: { type: string, enum: [read, readWrite] } }
+                - type: object
+                  required: [provider_type, mysql_dsn]
+                  properties:
+                    provider_type: { type: string, const: mysql }
+                    mysql_dsn: { type: string, format: password, writeOnly: true, maxLength: 8192, description: MySQL connection DSN using verified tls=true and a DYNAMIC_CREDENTIAL_ALLOWED_TARGETS host; encrypted at rest and never returned. }
+                    mysql_privileges: { type: array, uniqueItems: true, items: { type: string, enum: [SELECT, INSERT, UPDATE, DELETE] }, default: [SELECT] }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dynamic-credential-providers/{provider}/leases:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: provider
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS Dynamic Credentials]
+      operationId: issueDynamicCredential
+      summary: Issue a dynamic credential with a time-limited lease
+      description: Requires secret-write permission. The generated password is returned once and never stored by Rivergate. Default duration is 3600 seconds and the hard maximum is 86400 seconds. PostgreSQL login expiry is followed by asynchronous role revocation and session termination; Redis ACL users, MongoDB users and MySQL users are asynchronously removed by the worker.
+      parameters:
+        - { $ref: '#/components/parameters/CSRFToken' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody: { $ref: '#/components/requestBodies/DynamicLease' }
+      responses:
+        '201':
+          description: Credential issued after its durable audit event committed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedDynamicCredential' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dynamic-credential-leases:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [ANUBIS dynamic credentials]
+      operationId: listDynamicCredentialLeases
+      summary: List recent project dynamic credential leases
+      description: Requires project metadata access. Returns lease lifecycle metadata only; credential passwords are never stored or returned by this operation.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+      responses:
+        '200':
+          description: Recent lease metadata
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DynamicCredentialLeaseItems' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dynamic-credential-leases/{lease}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: lease
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [ANUBIS Dynamic Credentials]
+      operationId: getDynamicCredentialLease
+      summary: Read lease metadata
+      responses:
+        '200':
+          description: Lease metadata without credential material
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DynamicCredentialLease' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [ANUBIS Dynamic Credentials]
+      operationId: revokeDynamicCredential
+      summary: Revoke a lease immediately
+      parameters:
+        - { $ref: '#/components/parameters/CSRFToken' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200':
+          description: Revoked lease metadata
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DynamicCredentialLease' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dynamic-credential-leases/{lease}/renew:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - name: lease
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [ANUBIS Dynamic Credentials]
+      operationId: renewDynamicCredential
+      summary: Rotate the password and extend an active lease
+      description: Requires secret-write permission from the lease owner. The replacement password is returned once and is never stored by Rivergate.
+      parameters:
+        - { $ref: '#/components/parameters/CSRFToken' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody: { $ref: '#/components/requestBodies/DynamicLease' }
+      responses:
+        '200':
+          description: Renewed credential after its durable audit event committed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedDynamicCredential' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [HORUS PKI]
+      operationId: listCertificateAuthorities
+      summary: List certificate authorities
+      responses:
+        '200':
+          description: Certificate authorities
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/HORUSCertificateAuthority' } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [HORUS PKI]
+      operationId: createRootCertificateAuthority
+      summary: Create root certificate authority
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSCAInput' }
+      responses:
+        '201':
+          description: Created root CA with public certificate and opaque key reference omitted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificateAuthority' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-discovery/targets:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [HORUS PKI]
+      operationId: listCertificateDiscoveryTargets
+      summary: List certificate discovery targets
+      responses:
+        '200':
+          description: Certificate discovery targets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/HORUSCertificateDiscoveryTarget' } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [HORUS PKI]
+      operationId: createCertificateDiscoveryTarget
+      summary: Create certificate discovery target
+      description: Registers an exact host and port for scheduled TLS certificate inspection. The scanner performs a TLS handshake only and sends no application data.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, host, port]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                host: { type: string, description: DNS name or IP address. }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+                server_name: { type: string, description: TLS SNI and certificate verification name; defaults to host. }
+      responses:
+        '201':
+          description: TLS discovery target registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificateDiscoveryTarget' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-discovery/targets/{target}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: target, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    delete:
+      tags: [HORUS PKI]
+      operationId: deleteCertificateDiscoveryTarget
+      summary: Delete certificate discovery target
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Discovery target and observation removed }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/external:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    post:
+      tags: [HORUS PKI]
+      operationId: importExternalCertificateAuthority
+      summary: Import external certificate authority
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HORUSExternalCAInput' }
+      responses:
+        '201':
+          description: Imported external CA public certificate; no signing key is stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificateAuthority' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/est:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [HORUS PKI]
+      operationId: configureExternalCAESTEnrollment
+      summary: Configure external caest enrollment
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HORUSESTEnrollmentInput' }
+      responses:
+        '204': { description: EST enrollment endpoint configured; Basic Auth secret remains in ANUBIS }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/intermediates:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: createIntermediateCertificateAuthority
+      summary: Create intermediate certificate authority
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSCAInput' }
+      responses:
+        '201':
+          description: Created subordinate CA; key reference is not returned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificateAuthority' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/intermediate-requests:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: createOfflineIntermediateRequest
+      summary: Create offline intermediate request
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSCAInput' }
+      responses:
+        '201': { description: Created protected intermediate key and CSR for offline parent signing, content: { application/json: { schema: { $ref: '#/components/schemas/HORUSCASigningRequest' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/ca-signing-requests/{request}/import:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: request, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: importOfflineIntermediateCertificate
+      summary: Import offline intermediate certificate
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [certificate_pem], properties: { certificate_pem: { type: string, maxLength: 98304 } } }
+      responses:
+        '201':
+          description: Imported the certificate signed for this pending CA request
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificateAuthority' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/ca-signing-requests:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [HORUS PKI]
+      operationId: listPendingCARequests
+      summary: List pending CA requests
+      responses:
+        '200':
+          description: Pending offline CA signing requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/HORUSCASigningRequest' } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/status:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [HORUS PKI]
+      operationId: setCertificateAuthorityStatus
+      summary: Set certificate authority status
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [status], properties: { status: { type: string, enum: [active, disabled] } } }
+      responses:
+        '204': { description: CA status updated }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/destroy:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: destroyCertificateAuthorityKey
+      summary: Destroy certificate authority key
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Encrypted CA private key destroyed; public certificate inventory retained }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/rollover:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: rolloverIntermediateCA
+      summary: Rollover intermediate CA
+      description: Creates a new intermediate under the same parent and disables issuance from the old intermediate. Previously issued leaf certificates retain their old chain.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSCAInput' }
+      responses:
+        '201':
+          description: Replacement intermediate created and linked to the previous CA
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificateAuthority' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/rollover-root:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: rolloverRootCA
+      summary: Rollover root CA
+      description: Creates an independent replacement root, links it to the previous root, and disables issuance throughout the old CA hierarchy. Existing certificate chains are unchanged; the operator distributes the replacement root to relying parties out of band. The new root is not cross-signed by the previous one.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSCAInput' }
+      responses:
+        '201':
+          description: Replacement root created and old hierarchy disabled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificateAuthority' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/compromise:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: recoverCompromisedCA
+      summary: Recover compromised CA
+      description: Revokes the CA and descendants, revokes their leaf certificates, destroys managed descendant signing keys, and republishes the parent CRL when available. A compromised root still requires out-of-band trust-store replacement.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Authority marked compromised and affected managed keys destroyed }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificates:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [HORUS PKI]
+      operationId: listCertificates
+      summary: List certificates
+      responses:
+        '200':
+          description: Issued certificate inventory
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/HORUSCertificate' } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificates/{certificate}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: certificate, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [HORUS PKI]
+      operationId: getCertificate
+      summary: Get certificate
+      responses:
+        '200':
+          description: Public X.509 certificate and lifecycle metadata
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificate' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/certificates:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: issueCertificate
+      summary: Issue certificate
+      description: Workload identities may call this operation with certificate.issue permission; CA private keys are never returned.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HORUSIssueInput' }
+      responses:
+        '201':
+          description: Issued public certificate after ANUBIS signing and durable audit
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificate-authorities/{ca}/certificates/bulk:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: ca, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: bulkIssueCertificates
+      summary: Bulk issue certificates
+      description: Issues up to 20 CSRs independently and returns one result for each request. The operation is partially successful when some CSR or policy checks fail.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HORUSBulkIssueInput' }
+      responses:
+        '200':
+          description: Per-request issuance results
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSBulkCertificateResultSet' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificates/bulk-renew:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    post:
+      tags: [HORUS PKI]
+      operationId: bulkRenewCertificates
+      summary: Bulk renew certificates
+      description: Renews up to 20 certificates independently using replacement CSRs supplied by their key holders.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HORUSBulkRenewInput' }
+      responses:
+        '200':
+          description: Per-request renewal results
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSBulkCertificateResultSet' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/acme/accounts:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [HORUS PKI]
+      operationId: listACMEAccounts
+      summary: List ACME accounts
+      responses:
+        '200':
+          description: Configured ACME accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/HORUSACMEAccount' } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [HORUS PKI]
+      operationId: createACMEAccount
+      summary: Create ACME account
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HORUSACMEAccountInput' }
+      responses:
+        '201':
+          description: ACME account registered with an ANUBIS protected account key
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSACMEAccount' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/acme/accounts/{account}/key-rollover:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: account, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: rolloverACMEAccountKey
+      summary: Rollover ACME account key
+      description: Creates a replacement protected key, rolls the registered ACME account key, and retains a recoverable pending key reference across interruptions.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: ACME account key rolled over }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dns-providers:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [HORUS PKI]
+      operationId: listDNSProviders
+      summary: List DNS providers
+      responses:
+        '200':
+          description: Configured DNS providers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/HORUSDNSProvider' } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/dns-providers/{providerType}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    post:
+      tags: [HORUS PKI]
+      operationId: configureDNSProvider
+      summary: Configure DNS provider
+      parameters:
+        - { name: providerType, in: path, required: true, schema: { type: string, enum: [cloudflare, route53, gcloud, azuredns] } }
+        - { $ref: '#/components/parameters/CSRFToken' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HORUSDNSProviderInput' }
+      responses:
+        '201':
+          description: DNS provider configured using a reference to an ANUBIS secret
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSDNSProvider' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/acme/accounts/{account}/certificates:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: account, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: issueACMECertificateHTTP01OrTLSALPN01
+      summary: Issue ACME certificate HTTP 01 or tlsalpn 01
+      description: Issues using HTTP-01 or TLS-ALPN-01. HTTP-01 requires public routing of /.well-known/acme-challenge/ to HORUS. TLS-ALPN-01 requires HORUS_TLS_ALPN_ADDR to receive public TCP/443 challenge connections.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSIssueInput' }
+      responses:
+        '201':
+          description: Issued and verified ACME certificate chain
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/acme/accounts/{account}/certificates/{certificate}/renew:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: account, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+      - { name: certificate, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: renewACMECertificateHTTP01OrTLSALPN01
+      summary: Renew ACME certificate HTTP 01 or tlsalpn 01
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSIssueInput' }
+      responses:
+        '201':
+          description: Replacement ACME certificate issued and old certificate marked superseded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/acme/accounts/{account}/dns-providers/{provider}/certificates:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: account, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+      - { name: provider, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: issueACMECertificate
+      summary: Issue ACME certificate
+      description: DNS-01 issuance uses a configured provider; the API token remains an ANUBIS secret.
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSIssueInput' }
+      responses:
+        '201':
+          description: Issued and verified ACME certificate chain
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/acme/accounts/{account}/dns-providers/{provider}/certificates/{certificate}/renew:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: account, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+      - { name: provider, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+      - { name: certificate, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+    post:
+      tags: [HORUS PKI]
+      operationId: renewACMECertificate
+      summary: Renew ACME certificate
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSIssueInput' }
+      responses:
+        '201':
+          description: Replacement ACME certificate issued and old certificate marked superseded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificates/{certificate}/renew:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: certificate, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: renewCertificate
+      summary: Renew certificate
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/HORUSIssueInput' }
+      responses:
+        '201':
+          description: Replacement certificate issued; the prior certificate is marked superseded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HORUSCertificate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/certificates/{certificate}/revoke:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { name: certificate, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [HORUS PKI]
+      operationId: revokeCertificate
+      summary: Revoke certificate
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [reason_code], properties: { reason_code: { type: integer, minimum: 0, maximum: 10, not: { const: 7 } } } }
+      responses:
+        '204': { description: Certificate revoked and cached CRL invalidated }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/public/certificate-authorities/{ca}/certificate:
+    get:
+      tags: [HORUS PKI]
+      operationId: getPublicCACertificate
+      summary: Get public CA certificate
+      security: []
+      parameters: [{ name: ca, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: PEM encoded public CA certificate, content: { application/x-pem-file: { schema: { type: string } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/public/certificate-authorities/{ca}/crl:
+    get:
+      tags: [HORUS PKI]
+      operationId: getCertificateRevocationList
+      summary: Get certificate revocation list
+      security: []
+      parameters: [{ name: ca, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: DER encoded X.509 CRL, content: { application/pkix-crl: { schema: { type: string, format: binary } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/public/certificate-authorities/{ca}/ocsp:
+    post:
+      tags: [HORUS PKI]
+      operationId: checkCertificateOCSPStatus
+      summary: Check certificate OCSP status
+      security: []
+      parameters: [{ name: ca, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/ocsp-request: { schema: { type: string, format: binary } }
+      responses:
+        '200': { description: DER encoded OCSP response, content: { application/ocsp-response: { schema: { type: string, format: binary } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects:
+    parameters: [{ $ref: '#/components/parameters/Organization' }]
+    get:
+      tags: [Projects]
+      operationId: listProjects
+      summary: List projects
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+    post:
+      tags: [Projects]
+      operationId: createProject
+      summary: Create project
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/JSON' }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [Projects]
+      operationId: getProject
+      summary: Get project
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Projects]
+      operationId: updateProject
+      summary: Update project
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/JSON' }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Projects]
+      operationId: deleteProject
+      summary: Delete project
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Project soft-deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}/environments:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+    get:
+      tags: [Environments]
+      operationId: listEnvironments
+      summary: List environments
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+    post:
+      tags: [Environments]
+      operationId: createEnvironment
+      summary: Create environment
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/JSON' }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+    get:
+      tags: [Environments]
+      operationId: getEnvironment
+      summary: Get environment
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Environments]
+      operationId: updateEnvironment
+      summary: Update environment
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/JSON' }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Environments]
+      operationId: deleteEnvironment
+      summary: Delete environment
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Environment soft-deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+    get:
+      tags: [ANUBIS Secrets]
+      operationId: listSecrets
+      summary: List secrets
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+    post:
+      tags: [ANUBIS Secrets]
+      operationId: createSecret
+      summary: Create secret
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/SecretInput' }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets/{secret}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+      - { $ref: '#/components/parameters/Secret' }
+    get:
+      tags: [ANUBIS Secrets]
+      operationId: getSecretMetadata
+      summary: Get secret metadata
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [ANUBIS Secrets]
+      operationId: updateSecret
+      summary: Update secret
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/SecretInput' }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [ANUBIS Secrets]
+      operationId: deleteSecret
+      summary: Delete secret
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Secret soft-deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets/{secret}/rotation-policy:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+      - { $ref: '#/components/parameters/Secret' }
+    get:
+      tags: [ANUBIS Secrets]
+      operationId: getSecretRotationPolicy
+      summary: Get secret rotation policy
+      responses:
+        '200': { description: Rotation schedule, content: { application/json: { schema: { $ref: '#/components/schemas/SecretRotationPolicy' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [ANUBIS Secrets]
+      operationId: setSecretRotationPolicy
+      summary: Set secret rotation policy
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody: { $ref: '#/components/requestBodies/SecretRotationPolicy' }
+      responses:
+        '200': { description: Rotation schedule saved, content: { application/json: { schema: { $ref: '#/components/schemas/SecretRotationPolicy' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [ANUBIS Secrets]
+      operationId: deleteSecretRotationPolicy
+      summary: Delete secret rotation policy
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      responses:
+        '204': { description: Rotation schedule removed and pending request cancelled }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets/{secret}/rotation-requests:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+      - { $ref: '#/components/parameters/Secret' }
+    get:
+      tags: [ANUBIS Secrets]
+      operationId: listSecretRotationRequests
+      summary: List secret rotation requests
+      responses:
+        '200':
+          description: Recent rotation requests for this secret
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/SecretRotationRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets/{secret}/versions:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+      - { $ref: '#/components/parameters/Secret' }
+    get:
+      tags: [ANUBIS Secrets]
+      operationId: listSecretVersions
+      summary: List secret versions
+      parameters:
+        - { name: before, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200': { $ref: '#/components/responses/Items' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets/{secret}/versions/{version}:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+      - { $ref: '#/components/parameters/Secret' }
+      - name: version
+        in: path
+        required: true
+        schema: { type: integer, minimum: 1 }
+    get:
+      tags: [ANUBIS Secrets]
+      operationId: readSecretVersion
+      summary: Read secret version
+      responses:
+        '200':
+          description: Secret value after the durable read audit commits
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecretValue' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets/{secret}/value:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+      - { $ref: '#/components/parameters/Secret' }
+    get:
+      tags: [ANUBIS Secrets]
+      operationId: readCurrentSecretValue
+      summary: Read current secret value
+      responses:
+        '200':
+          description: Current secret value after the durable read audit commits
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecretValue' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/organizations/{organization}/projects/{project}/environments/{environment}/secrets/{secret}/rollback:
+    parameters:
+      - { $ref: '#/components/parameters/Organization' }
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Environment' }
+      - { $ref: '#/components/parameters/Secret' }
+    post:
+      tags: [ANUBIS Secrets]
+      operationId: rollbackSecret
+      summary: Rollback secret
+      parameters: [{ $ref: '#/components/parameters/CSRFToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [version], properties: { version: { type: integer, minimum: 1 } } }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+components:
+  securitySchemes:
+    BearerToken:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: Personal API token; Rivergate stores only its SHA-256 verifier.
+    BrowserSession:
+      type: apiKey
+      in: cookie
+      name: rivergate_session
+      description: Local bootstrap/recovery or OIDC browser session. Cookie-authenticated mutations also require X-CSRF-Token.
+  parameters:
+    CSRFToken:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      schema: { type: string }
+      description: Required for cookie-authenticated mutations; not used with bearer tokens.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 16, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+      description: Caller-generated key for safe operation retries; the same key cannot issue a second credential.
+    Organization: { name: organization, in: path, required: true, schema: { type: string } }
+    Project: { name: project, in: path, required: true, schema: { type: string } }
+    Environment: { name: environment, in: path, required: true, schema: { type: string } }
+    Secret: { name: secret, in: path, required: true, schema: { type: string } }
+    Principal: { name: principal, in: path, required: true, schema: { type: string } }
+  requestBodies:
+    JSON:
+      required: true
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: true }
+    OrganizationInput:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [slug, display_name]
+            properties: { slug: { type: string }, display_name: { type: string } }
+    OrganizationUpdate:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [display_name]
+            properties: { display_name: { type: string } }
+    SecretInput:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name, type, value]
+            properties:
+              name: { type: string }
+              type: { type: string, enum: [generic, database, api_key, password, certificate, json] }
+              value: { type: string, writeOnly: true, maxLength: 1048576 }
+              description: { type: string }
+              tags: { type: array, items: { type: string } }
+              expires_at: { type: [string, 'null'], format: date-time }
+    SecretRotationPolicy:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [interval_seconds]
+            properties:
+              interval_seconds: { type: integer, minimum: 3600, maximum: 31536000, description: Time between requests to publish a replacement secret version. }
+    DynamicLease:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              duration_seconds: { type: integer, minimum: 0, maximum: 86400, default: 3600, description: Zero or omission uses the one-hour default; minimum nonzero duration is 60 seconds. }
+    HORUSCAInput:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/HORUSCAInput' }
+    HORUSIssueInput:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/HORUSIssueInput' }
+  schemas:
+    WorkloadToken:
+      type: object
+      required: [access_token, token_type, expires_at, expires_in]
+      properties:
+        access_token: { type: string, readOnly: true }
+        token_type: { type: string, enum: [Bearer] }
+        expires_at: { type: string, format: date-time }
+        expires_in: { type: integer, minimum: 1, maximum: 300 }
+    HORUSPolicy:
+      type: object
+      additionalProperties: false
+      required: [max_validity_days, allowed_dns, allowed_eku]
+      properties:
+        max_validity_days: { type: integer, minimum: 1, maximum: 397 }
+        allowed_dns: { type: array, items: { type: string, format: hostname } }
+        allowed_ip_cidrs: { type: array, items: { type: string, format: cidr } }
+        allowed_email_domains: { type: array, items: { type: string, format: hostname } }
+        allow_ip: { type: boolean, default: false }
+        allow_email: { type: boolean, default: false }
+        allowed_eku: { type: array, minItems: 1, items: { type: string, enum: [server_auth, client_auth, code_signing, email_protection] } }
+        required_eku: { type: array, items: { type: string, enum: [server_auth, client_auth, code_signing, email_protection] } }
+    HORUSCAInput:
+      type: object
+      additionalProperties: false
+      required: [name, common_name, validity_days, policy]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        common_name: { type: string, minLength: 1, maxLength: 255 }
+        key_algorithm: { type: string, enum: [ECDSA_P256, ML_DSA_44, ML_DSA_65, ML_DSA_87], default: ECDSA_P256, description: Signing algorithm for the new CA key. ML-DSA certificates require compatible clients. }
+        validity_days: { type: integer, minimum: 1, maximum: 3650 }
+        path_length: { type: [integer, 'null'], minimum: 0, maximum: 8 }
+        policy: { $ref: '#/components/schemas/HORUSPolicy' }
+    HORUSExternalCAInput:
+      type: object
+      additionalProperties: false
+      required: [name, certificate_pem]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        certificate_pem: { type: string, maxLength: 98304, writeOnly: true }
+        policy: { $ref: '#/components/schemas/HORUSPolicy' }
+    HORUSESTEnrollmentInput:
+      type: object
+      additionalProperties: false
+      required: [directory_url, environment_id, secret_id, username, policy]
+      properties:
+        directory_url: { type: string, format: uri, description: HTTPS origin allowlisted by HORUS_ACME_ALLOWED_HOSTS. }
+        environment_id: { type: string }
+        secret_id: { type: string, description: Secret stores the EST HTTP Basic password in ANUBIS. }
+        username: { type: string, minLength: 1, maxLength: 255 }
+        policy: { $ref: '#/components/schemas/HORUSPolicy' }
+    HORUSCASigningRequest:
+      type: object
+      required: [id, parent_ca_id, name, common_name, key_algorithm, csr_pem, validity_days, policy, status, created_at]
+      properties:
+        id: { type: string }
+        parent_ca_id: { type: string }
+        name: { type: string }
+        common_name: { type: string }
+        key_algorithm: { type: string, enum: [ECDSA_P256, ML_DSA_44, ML_DSA_65, ML_DSA_87] }
+        csr_pem: { type: string, description: PKCS#10 CSR; it contains the public key only. }
+        path_length: { type: integer, minimum: 0 }
+        validity_days: { type: integer, minimum: 1, maximum: 3650 }
+        policy: { $ref: '#/components/schemas/HORUSPolicy' }
+        status: { type: string, enum: [pending] }
+        created_at: { type: string, format: date-time }
+    HORUSIssueInput:
+      type: object
+      additionalProperties: false
+      required: [csr_pem, purpose]
+      properties:
+        csr_pem: { type: string, maxLength: 98304, description: PEM CSR. The CSR private key remains with the caller. }
+        purpose: { type: string, enum: [server_auth, client_auth, code_signing, email_protection] }
+        challenge_type: { type: string, enum: [dns-01, http-01, tls-alpn-01], description: Defaults to dns-01 on the DNS-provider route and http-01 on the direct route. }
+    HORUSBulkIssueInput:
+      type: object
+      additionalProperties: false
+      required: [requests]
+      properties:
+        requests:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { $ref: '#/components/schemas/HORUSIssueInput' }
+    HORUSBulkRenewRequest:
+      type: object
+      additionalProperties: false
+      required: [certificate_id, csr_pem]
+      properties:
+        certificate_id: { type: string }
+        csr_pem: { type: string, maxLength: 98304, description: Replacement PEM CSR. The caller retains its private key. }
+        acme_account_id: { type: string, pattern: '^[a-f0-9]{32}$', description: Include for ACME certificates. }
+        dns_provider_id: { type: string, pattern: '^[a-f0-9]{32}$', description: Required for DNS-01; omit for HTTP-01 and TLS-ALPN-01. }
+        challenge_type: { type: string, enum: [dns-01, http-01, tls-alpn-01] }
+    HORUSBulkRenewInput:
+      type: object
+      additionalProperties: false
+      required: [requests]
+      properties:
+        requests:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { $ref: '#/components/schemas/HORUSBulkRenewRequest' }
+    HORUSBulkCertificateResult:
+      type: object
+      required: [index]
+      properties:
+        index: { type: integer, minimum: 0, description: Zero-based index in the submitted batch. }
+        certificate: { $ref: '#/components/schemas/HORUSCertificate' }
+        error_code: { type: string, enum: [invalid_request, forbidden, not_found, conflict, service_unavailable, operation_cancelled] }
+    HORUSBulkCertificateResultSet:
+      type: object
+      required: [results, created, failed]
+      properties:
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/HORUSBulkCertificateResult' }
+        created: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+    HORUSACMEAccountInput:
+      type: object
+      additionalProperties: false
+      required: [directory_url, contact_email, agree_to_terms]
+      properties:
+        directory_url: { type: string, format: uri, pattern: '^https://', description: HTTPS ACME directory. Custom directory hostnames must appear in HORUS_ACME_ALLOWED_HOSTS. }
+        contact_email: { type: string, format: email, maxLength: 320 }
+        agree_to_terms: { type: boolean, description: Must be true to accept the ACME terms of service. }
+    HORUSDNSProviderInput:
+      type: object
+      additionalProperties: false
+      required: [name, environment_id, secret_id, zone_name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        environment_id: { type: string }
+        secret_id: { type: string }
+        zone_id: { type: string, maxLength: 256, description: "Required for Cloudflare, Route 53 and Google Cloud DNS. Azure DNS uses zone_name." }
+        zone_name: { type: string, format: hostname }
+    HORUSDNSProvider:
+      type: object
+      required: [id, name, type, zone_name, status, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        type: { type: string, enum: [cloudflare, route53, gcloud, azuredns] }
+        zone_name: { type: string }
+        status: { type: string, enum: [active, disabled] }
+        created_at: { type: string, format: date-time }
+    HORUSACMEAccount:
+      type: object
+      required: [id, directory_url, account_url, contact, status, created_at]
+      properties:
+        id: { type: string }
+        directory_url: { type: string, format: uri }
+        account_url: { type: string, format: uri }
+        contact: { type: array, items: { type: string } }
+        status: { type: string, enum: [active, disabled] }
+        created_at: { type: string, format: date-time }
+    HORUSCertificateDiscoveryTarget:
+      type: object
+      required: [id, name, host, port, server_name, scan_status, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        host: { type: string }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        server_name: { type: string }
+        scan_status: { type: string, enum: [pending, scanned, failed] }
+        certificate_status: { type: string }
+        certificate_fingerprint: { type: string }
+        certificate_pem: { type: string }
+        certificate_chain_pem: { type: string }
+        not_after: { type: string, format: date-time }
+        last_scan_at: { type: string, format: date-time }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+    HORUSCertificateAuthority:
+      type: object
+      required: [id, organization_id, project_id, name, type, certificate_pem, policy, status, est_enabled, created_at]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        project_id: { type: string }
+        parent_ca_id: { type: string }
+        replaces_ca_id: { type: string, description: Previous intermediate authority replaced by this rollover. }
+        name: { type: string }
+        type: { type: string, enum: [root, intermediate, external] }
+        key_algorithm: { type: string, enum: [external, ECDSA_P256, ML_DSA_44, ML_DSA_65, ML_DSA_87] }
+        key_provider: { type: string, enum: [external, software, pkcs11], description: Provider holding the CA signing key. }
+        est_enabled: { type: boolean, description: External CA has an active EST simpleenroll configuration. }
+        certificate_pem: { type: string }
+        certificate_chain_pem: { type: string, description: PEM certificates ordered from this CA certificate through its parent chain. }
+        path_length: { type: integer, minimum: 0 }
+        policy: { $ref: '#/components/schemas/HORUSPolicy' }
+        status: { type: string, enum: [active, disabled, revoked, destroyed] }
+        not_after: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    HORUSCertificate:
+      type: object
+      required: [id, organization_id, project_id, ca_id, serial_number, certificate_pem, subject, purpose, status, not_before, not_after]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        project_id: { type: string }
+        ca_id: { type: string }
+        serial_number: { type: string }
+        certificate_pem: { type: string }
+        certificate_chain_pem: { type: string, description: PEM certificates ordered from the issued certificate through its issuer chain. }
+        subject: { type: object }
+        dns_names: { type: array, items: { type: string } }
+        ip_addresses: { type: array, items: { type: string } }
+        email_addresses: { type: array, items: { type: string } }
+        purpose: { type: string }
+        owner_principal_id: { type: string }
+        status: { type: string, enum: [active, revoked, expired, superseded] }
+        not_before: { type: string, format: date-time }
+        not_after: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time }
+        revocation_reason: { type: integer }
+        supersedes_certificate_id: { type: string }
+        provenance: { type: string, enum: [internal, kubernetes, acme, external] }
+        acme_account_id: { type: string }
+        created_at: { type: string, format: date-time }
+    CreateKMSKeyRequest:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, pattern: '^[A-Za-z][A-Za-z0-9._-]{0,127}$' }
+    KMSKeyStatusRequest:
+      type: object
+      required: [status]
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [enabled, disabled] }
+    KMSEncryptRequest:
+      type: object
+      required: [plaintext]
+      additionalProperties: false
+      properties:
+        plaintext: { type: string, format: byte, description: Plaintext bytes encoded as base64; maximum decoded length 1 MiB. }
+        context: { type: string, maxLength: 1024, description: Optional authenticated context that must match during decryption. }
+    KMSEnvelope:
+      type: object
+      required: [format_version, algorithm, key_id, key_version, nonce, ciphertext]
+      properties:
+        format_version: { type: integer, const: 1 }
+        algorithm: { type: string, const: AES-256-GCM }
+        key_id: { type: string }
+        key_version: { type: integer, minimum: 1 }
+        nonce: { type: string, format: byte }
+        ciphertext: { type: string, format: byte }
+        context: { type: string, maxLength: 1024 }
+    KMSDataKey:
+      type: object
+      required: [key_id, key_version, plaintext_key, encrypted_key, data_key_id]
+      properties:
+        key_id: { type: string }
+        key_version: { type: integer, minimum: 1 }
+        plaintext_key: { type: string, format: byte, description: Returned once; keep in memory only. }
+        encrypted_key: { type: string, format: byte }
+        data_key_id: { type: string }
+    KMSKey:
+      type: object
+      required: [id, organization_id, project_id, name, status, active_version, created_at, updated_at]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        project_id: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [enabled, disabled, destroyed] }
+        active_version: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        destruction_request: { $ref: '#/components/schemas/KMSDestructionRequest' }
+    KMSDestructionRequest:
+      type: object
+      required: [id, key_id, requested_by, requested_at, destroy_after, status]
+      properties:
+        id: { type: string }
+        key_id: { type: string }
+        requested_by: { type: string }
+        requested_at: { type: string, format: date-time }
+        destroy_after: { type: string, format: date-time }
+        status: { type: string, enum: [pending] }
+    ObservabilityOverview:
+      type: object
+      required: [sampled_at, api, components, pools, rotation, horus, worker_telemetry_available, active_alerts]
+      properties:
+        sampled_at: { type: string, format: date-time }
+        api: { $ref: '#/components/schemas/ProcessTelemetry' }
+        components:
+          type: array
+          items: { $ref: '#/components/schemas/ComponentStatus' }
+        pools: { $ref: '#/components/schemas/PoolSnapshot' }
+        rotation: { $ref: '#/components/schemas/RotationSnapshot' }
+        horus: { $ref: '#/components/schemas/HORUSSnapshot' }
+        worker_telemetry_available: { type: boolean }
+        worker_telemetry: { $ref: '#/components/schemas/WorkerTelemetry' }
+        active_alerts:
+          type: array
+          items: { type: string }
+    OrganizationOSIRISOverview:
+      type: object
+      required: [sampled_at, api, usage_trend, anubis, horus, authorities, expiring_authorities, expired_authorities, certificate_status, expired_certificates, expiry_timeline, events, components, alerts]
+      properties:
+        sampled_at: { type: string, format: date-time }
+        api:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/OrganizationRequestSummary' }
+        usage_trend:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationDailyUsage' }
+        anubis:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/OrganizationOperationSummary' }
+        horus:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/OrganizationOperationSummary' }
+        authorities:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationAuthorityHealth' }
+        expiring_authorities: { type: integer, minimum: 0, description: Registered non-revoked CA certificates expiring within 30 days. }
+        expired_authorities: { type: integer, minimum: 0, description: Registered non-revoked CA certificates past their not-after date. }
+        certificate_status: { $ref: '#/components/schemas/OrganizationCertificateStatusHealth' }
+        expired_certificates: { type: integer, minimum: 0 }
+        expiry_timeline:
+          type: array
+          items: { $ref: '#/components/schemas/CertificateExpiryBucket' }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationTelemetryEvent' }
+        components:
+          type: array
+          items: { $ref: '#/components/schemas/ComponentStatus' }
+        alerts:
+          type: array
+          items: { type: string }
+    OrganizationRequestSummary:
+      type: object
+      required: [requests_24_hours, average_ms, p95_ms]
+      properties:
+        requests_24_hours: { type: integer, minimum: 0, description: Successful authorized organization-scoped requests only. Client errors are excluded so cross-tenant probes cannot alter another organization's dashboard; operation failures are counted from tenant audit events. }
+        average_ms: { type: number, minimum: 0 }
+        p95_ms: { type: number, minimum: 0 }
+    OrganizationOperationSummary:
+      type: object
+      required: [operations_24_hours, failures_24_hours]
+      properties:
+        operations_24_hours: { type: integer, minimum: 0 }
+        failures_24_hours: { type: integer, minimum: 0 }
+    OrganizationDailyUsage:
+      type: object
+      required: [date, component, requests]
+      properties:
+        date: { type: string, format: date-time }
+        component: { type: string, enum: [anubis, horus] }
+        requests: { type: integer, minimum: 0 }
+    OrganizationAuthorityHealth:
+      type: object
+      required: [kind, status, count]
+      properties:
+        kind: { type: string, enum: [root, intermediate, external] }
+        status: { type: string, enum: [active, disabled, revoked, destroyed] }
+        count: { type: integer, minimum: 0 }
+    OrganizationCertificateStatusHealth:
+      type: object
+      required: [stale_crls]
+      properties:
+        stale_crls: { type: integer, minimum: 0, description: Managed authorities with revoked certificates and a missing or expired CRL. }
+    CertificateExpiryBucket:
+      type: object
+      required: [date, count]
+      properties:
+        date: { type: string, format: date-time }
+        count: { type: integer, minimum: 0 }
+    OrganizationTelemetryEvent:
+      type: object
+      required: [occurred_at, component, action, outcome]
+      properties:
+        occurred_at: { type: string, format: date-time }
+        component: { type: string, enum: [anubis, horus] }
+        action: { type: string, maxLength: 128 }
+        outcome: { type: string, maxLength: 32 }
+        route: { type: string, maxLength: 512 }
+        duration_ms: { type: number, minimum: 0 }
+        trace_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+    ProcessTelemetry:
+      type: object
+      required: [service, started_at, uptime_seconds, requests_since_start, server_errors_since_start, average_request_seconds, otlp_export_configured, otlp_logs_configured, otlp_metrics_configured, otlp_traces_configured, prometheus_scrape_configured, secret_operations_since_start, secret_failures_since_start, key_operations_since_start, key_failures_since_start, horus_operations_since_start, horus_failures_since_start]
+      properties:
+        service: { type: string, const: rivergate-api }
+        started_at: { type: string, format: date-time }
+        uptime_seconds: { type: number, minimum: 0 }
+        requests_since_start: { type: integer, minimum: 0 }
+        server_errors_since_start: { type: integer, minimum: 0 }
+        average_request_seconds: { type: number, minimum: 0 }
+        otlp_export_configured: { type: boolean }
+        otlp_logs_configured: { type: boolean }
+        otlp_metrics_configured: { type: boolean }
+        otlp_traces_configured: { type: boolean }
+        prometheus_scrape_configured: { type: boolean }
+        secret_operations_since_start: { type: integer, minimum: 0 }
+        secret_failures_since_start: { type: integer, minimum: 0 }
+        key_operations_since_start: { type: integer, minimum: 0 }
+        key_failures_since_start: { type: integer, minimum: 0 }
+        horus_operations_since_start: { type: integer, minimum: 0 }
+        horus_failures_since_start: { type: integer, minimum: 0 }
+    HORUSSnapshot:
+      type: object
+      required: [available, active_authorities, active_certificates, expiring_within_30_days, issued_last_24_hours, renewed_last_24_hours, revoked_last_24_hours]
+      properties:
+        available: { type: boolean }
+        active_authorities: { type: integer, minimum: 0 }
+        active_certificates: { type: integer, minimum: 0 }
+        expiring_within_30_days: { type: integer, minimum: 0 }
+        issued_last_24_hours: { type: integer, minimum: 0 }
+        renewed_last_24_hours: { type: integer, minimum: 0 }
+        revoked_last_24_hours: { type: integer, minimum: 0 }
+    PlatformRecoveryStatus:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        restore_enabled: { type: boolean }
+        tool_ready: { type: boolean }
+        backup_interval: { type: string }
+        backup_interval_seconds: { type: number, minimum: 0 }
+        retention_count: { type: integer }
+        encryption: { type: string }
+        encryption_key_id: { type: string }
+        required_root_keys: { type: array, items: { type: object, properties: { id: { type: string }, version: { type: integer } } } }
+        latest_backup_at: { type: string, format: date-time }
+        latest_verified_at: { type: string, format: date-time }
+        pending_jobs: { type: integer }
+        recovery_notice: { type: string }
+    PlatformBackup:
+      type: object
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [ready, missing, corrupt] }
+        manifest: { type: object, additionalProperties: true }
+        encrypted_bytes: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        verified_at: { type: string, format: date-time }
+    PoolSnapshot:
+      type: object
+      required: [postgres, redis]
+      properties:
+        postgres: { $ref: '#/components/schemas/PostgresPoolSnapshot' }
+        redis: { $ref: '#/components/schemas/RedisPoolSnapshot' }
+    PostgresPoolSnapshot:
+      type: object
+      required: [available, total, acquired, idle, max, acquire_count, acquire_wait_seconds, empty_acquire_count, cancelled_acquire_count]
+      properties:
+        available: { type: boolean }
+        total: { type: integer, minimum: 0 }
+        acquired: { type: integer, minimum: 0 }
+        idle: { type: integer, minimum: 0 }
+        max: { type: integer, minimum: 0 }
+        acquire_count: { type: integer, minimum: 0 }
+        acquire_wait_seconds: { type: number, minimum: 0 }
+        empty_acquire_count: { type: integer, minimum: 0 }
+        cancelled_acquire_count: { type: integer, minimum: 0 }
+        new_connections: { type: integer, minimum: 0 }
+    RedisPoolSnapshot:
+      type: object
+      required: [available, total, idle, pending, hits, misses, timeouts, wait_seconds]
+      properties:
+        available: { type: boolean }
+        total: { type: integer, minimum: 0 }
+        idle: { type: integer, minimum: 0 }
+        pending: { type: integer, minimum: 0 }
+        hits: { type: integer, minimum: 0 }
+        misses: { type: integer, minimum: 0 }
+        timeouts: { type: integer, minimum: 0 }
+        wait_seconds: { type: number, minimum: 0 }
+    RotationSnapshot:
+      type: object
+      required: [available, active_project_key_jobs, active_hierarchy_key_jobs, active_dek_reencryption_jobs, pending_secret_replacements, due_secret_purges, blocked_secret_purges, pending_lease_revocations, failed_leases_last_day]
+      properties:
+        available: { type: boolean }
+        active_project_key_jobs: { type: integer, minimum: 0 }
+        active_hierarchy_key_jobs: { type: integer, minimum: 0 }
+        active_dek_reencryption_jobs: { type: integer, minimum: 0 }
+        pending_secret_replacements: { type: integer, minimum: 0 }
+        due_secret_purges: { type: integer, minimum: 0 }
+        blocked_secret_purges: { type: integer, minimum: 0 }
+        pending_lease_revocations: { type: integer, minimum: 0 }
+        failed_leases_last_day: { type: integer, minimum: 0 }
+    WorkerTelemetry:
+      type: object
+      required: [service, uptime_seconds, jobs]
+      properties:
+        service: { type: string, const: rivergate-worker }
+        uptime_seconds: { type: number, minimum: 0 }
+        jobs:
+          type: array
+          items: { $ref: '#/components/schemas/WorkerJobSnapshot' }
+    WorkerJobSnapshot:
+      type: object
+      required: [kind, runs, failures, worked_batches, average_duration_seconds]
+      properties:
+        kind: { type: string, enum: [audit_checkpoint, project_key_rotation, key_hierarchy_rotation, dynamic_credential_expiry, secret_rotation_schedule, platform_recovery, horus_crl_publication] }
+        runs: { type: integer, minimum: 0 }
+        failures: { type: integer, minimum: 0 }
+        worked_batches: { type: integer, minimum: 0 }
+        average_duration_seconds: { type: number, minimum: 0 }
+    ComponentStatus:
+      type: object
+      required: [name, status]
+      properties:
+        name: { type: string, enum: [api, worker, postgres, redis] }
+        status: { type: string, enum: [ready, unavailable, not_configured] }
+    DynamicCredentialProvider:
+      type: object
+      required: [id, organization_id, project_id, type, host, port, database, status, created_at, updated_at]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        project_id: { type: string }
+        type: { type: string, enum: [postgresql, redis] }
+        host: { type: string }
+        port: { type: integer }
+        database: { type: string }
+        status: { type: string, enum: [active, disabled] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    DynamicCredentialProviderList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/DynamicCredentialProvider' }
+    DynamicCredentialLease:
+      type: object
+      required: [id, organization_id, project_id, provider_id, principal_id, status, expires_at, created_at, updated_at]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        project_id: { type: string }
+        provider_id: { type: string }
+        principal_id: { type: string }
+        status: { type: string, enum: [provisioning, active, renewing, revoke_pending, revoked, expired, failed] }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time }
+    DynamicCredentialLeaseItems:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/DynamicCredentialLease' }
+    IssuedDynamicCredential:
+      type: object
+      required: [lease, target, username, password, expires_at]
+      properties:
+        lease: { $ref: '#/components/schemas/DynamicCredentialLease' }
+        target:
+          type: object
+          required: [host, port, database]
+          properties:
+            host: { type: string }
+            port: { type: integer }
+            database: { type: string }
+        username: { type: string }
+        password: { type: string, description: Returned once only after durable audit commit; Rivergate does not store it. }
+        expires_at: { type: string, format: date-time }
+    ProjectKeyRotationJob:
+      type: object
+      required: [id, organization_id, project_id, from_key_id, from_key_version, to_key_id, to_key_version, status, processed, total, created_at, updated_at]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        project_id: { type: string }
+        from_key_id: { type: string }
+        from_key_version: { type: integer }
+        to_key_id: { type: string }
+        to_key_version: { type: integer }
+        status: { type: string, enum: [running, completed] }
+        processed: { type: integer, format: int64 }
+        total: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    DEKReencryptionJob:
+      type: object
+      required: [id, organization_id, project_id, status, processed_count, total_count, created_at, updated_at]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        project_id: { type: string }
+        status: { type: string, enum: [running, completed] }
+        processed_count: { type: integer, format: int64 }
+        total_count: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    DEKReencryptionItems:
+      type: object
+      required: [items, limit, offset]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/DEKReencryptionItem' }
+        limit: { type: integer, minimum: 1, maximum: 200 }
+        offset: { type: integer, minimum: 0 }
+    DEKReencryptionItem:
+      type: object
+      required: [environment_id, secret_id, version_id, version_number, status]
+      properties:
+        environment_id: { type: string }
+        secret_id: { type: string }
+        version_id: { type: string }
+        version_number: { type: integer, minimum: 1 }
+        status: { type: string, enum: [pending, completed] }
+    SecretRetentionPolicy:
+      type: object
+      required: [organization_id, project_id, retention_days, uses_default]
+      properties:
+        organization_id: { type: string }
+        project_id: { type: string }
+        retention_days: { type: integer, minimum: 1, maximum: 3650 }
+        uses_default: { type: boolean }
+        updated_at: { type: string, format: date-time }
+    HierarchyRotationJob:
+      type: object
+      required: [id, scope, to_key_id, to_key_version, status, processed, total, created_at, updated_at]
+      properties:
+        id: { type: string }
+        scope: { type: string, enum: [organization] }
+        organization_id: { type: string }
+        from_key_id: { type: string }
+        from_key_version: { type: integer }
+        to_key_id: { type: string }
+        to_key_version: { type: integer }
+        status: { type: string, enum: [running, completed] }
+        processed: { type: integer, format: int64 }
+        total: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    SecretRotationPolicy:
+      type: object
+      required: [organization_id, project_id, environment_id, secret_id, interval_seconds, next_rotation_at, enabled, updated_at]
+      properties:
+        organization_id: { type: string }
+        project_id: { type: string }
+        environment_id: { type: string }
+        secret_id: { type: string }
+        interval_seconds: { type: integer, minimum: 3600, maximum: 31536000 }
+        next_rotation_at: { type: string, format: date-time }
+        enabled: { type: boolean }
+        updated_at: { type: string, format: date-time }
+    SecretRotationRequest:
+      type: object
+      required: [id, secret_id, due_at, status, created_at]
+      properties:
+        id: { type: string }
+        secret_id: { type: string }
+        due_at: { type: string, format: date-time }
+        status: { type: string, enum: [pending, completed, cancelled] }
+        completed_version_number: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    APIToken:
+      type: object
+      required: [id, name, created_at, expires_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time }
+    SecretValue:
+      type: object
+      required: [value]
+      properties:
+        value: { type: string, description: Sensitive plaintext; returned only after authorization and durable audit commit. }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+  responses:
+    BadRequest:
+      description: Request is invalid
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Items:
+      description: Collection result
+      content:
+        application/json:
+          schema: { type: object, properties: { items: { type: array, items: { type: object, additionalProperties: true } }, next_cursor: { type: string } } }
+    DynamicCredentialProviders:
+      description: Dynamic credential provider metadata; target credentials are never returned.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DynamicCredentialProviderList' }
+    Resource:
+      description: Resource metadata
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: true }
+    Created:
+      description: Resource created
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: true }
+    Unauthorized:
+      description: Missing, expired, revoked, or invalid credentials
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Authentication succeeded but the operation is not authorized
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Resource conflicts with current state
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unavailable:
+      description: Dependency unavailable or durable operation could not commit
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
